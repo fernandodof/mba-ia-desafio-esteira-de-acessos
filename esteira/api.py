@@ -49,6 +49,8 @@ async def abrir(corpo: NovoPedido) -> dict:
     except Exception as erro:
         _falhar(pedido, erro)
     repositorio.salvar(pedido)
+    if (pedido["pedido"] or {}).get("tipo"):
+        repositorio.registrar(pedido["pedido_id"], "pedido_interpretado", pedido["pedido"])
     if pedido["pendencia"]:
         repositorio.registrar(pedido["pedido_id"], "pendencia_aberta", pedido["pendencia"])
     return pedido
