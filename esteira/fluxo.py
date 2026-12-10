@@ -13,10 +13,11 @@ Retentativa e revogação entram nas issues #7 e #8.
 
 from google.adk import Runner
 from google.adk.apps import App
-from google.adk.sessions import InMemorySessionService
+from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.adk.workflow import START, JoinNode, Workflow
 from google.genai import types
 
+from esteira import repositorio
 from esteira.interpretador import conferir, interpretador, perguntar, preparar
 from esteira.provisionamento import aprovacao, chat, concluir, criar_sensiveis, decidir, email, github, nuvem, politica
 
@@ -35,8 +36,10 @@ grafo = [
     ((email, github, chat, nuvem, criar_sensiveis), juntar, concluir),
 ]
 app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo))
-# shortcut: sessões em memória não sobrevivem a reinício; trocar por DatabaseSessionService na issue #6.
-runner = Runner(app=app, session_service=InMemorySessionService())
+# Sessões (eventos do workflow) em SQLite ao lado dos pedidos: uma pausa sobrevive a reinício da API
+# e a retomada reconstrói o ponto de parada a partir desses eventos. O var/ já existe aqui: o repositorio
+# o cria ao salvar o pedido, antes da primeira conexão do ADK (é o que faz um clone limpo funcionar).
+runner = Runner(app=app, session_service=SqliteSessionService(str(repositorio.DB.with_name("sessoes.db"))))
 
 
 async def _rodar(pedido_id: str, mensagem: types.Content) -> dict:
@@ -51,6 +54,10 @@ async def _rodar(pedido_id: str, mensagem: types.Content) -> dict:
                 saida["situacao"] = "aguardando_resposta"
                 # O payload (tipo e o que mais a pausa trouxer) vai inteiro para a pendência.
                 saida["pendencia"] = {"id": chamada.id, "mensagem": chamada.args["message"], **(chamada.args.get("payload") or {})}
+    # Todo caminho normal termina com situacao (conferir/concluir ou uma pausa). Sem ela o ADK não fez nada,
+    # p.ex. a pausa já fora respondida antes de um kill entre o evento do ADK e repositorio.salvar: vira falhou.
+    if "situacao" not in saida:
+        raise RuntimeError("retomada sem efeito")
     return saida
 
 
