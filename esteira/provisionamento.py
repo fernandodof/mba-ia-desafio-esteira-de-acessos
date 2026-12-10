@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 from google.adk import Context
+from google.adk.events import RequestInput
 
 from esteira import repositorio
 
@@ -35,7 +36,7 @@ async def politica(ctx: Context, node_input: dict) -> dict:
     pedido = node_input["pedido"]
     ctx.state["pedido"] = pedido  # concluir devolve o pedido junto com os acessos
     acessos = calcular_acessos(pedido["time"], pedido["nivel"])
-    # Sensíveis ficam de fora até a aprovação do gestor (issue #5 liga o ramo de aprovação aqui).
+    # Sensíveis ficam de fora dos ramos comuns: só o ramo aprovacao -> criar_sensiveis os cria.
     for chave in CHAVES:
         acessos[chave] = [item for item in acessos[chave] if item not in acessos["sensiveis"][chave]]
     return acessos
@@ -89,9 +90,36 @@ async def nuvem(ctx: Context, node_input: dict) -> list[dict]:
     return criados
 
 
+def aprovacao(ctx: Context, node_input: dict) -> RequestInput | dict:
+    """Ramo dos sensíveis: pausa só este ramo até o gestor do time responder; sem sensíveis, segue direto."""
+    ctx.state["sensiveis"] = node_input["sensiveis"]
+    lista = [{"sistema": s, "recurso": r} for s, k in (("github", "times_github"), ("nuvem", "papeis_nuvem")) for r in node_input["sensiveis"][k]]
+    if not lista:
+        return {}
+    gestor = ctx.state["gestor"]
+    return RequestInput(
+        message=f"Aprovação de {gestor['nome']} ({gestor['email']}), gestor(a) do time, para os acessos sensíveis.",
+        payload={"tipo": "aprovacao", "gestor": gestor, "acessos_sensiveis": lista},
+    )
+
+
+def decidir(ctx: Context, node_input: dict) -> dict:
+    """Registra a decisão do gestor uma vez só, fora de criar_sensiveis (que pode ser retentado na #7)."""
+    if "aprovado" in node_input:  # perfil sem sensíveis: não houve pausa nem decisão
+        repositorio.registrar(ctx.session.id, "decisao_gestor", {"gestor": ctx.state["gestor"], "aprovado": node_input["aprovado"]})
+    return node_input
+
+
+async def criar_sensiveis(ctx: Context, node_input: dict) -> list[dict]:
+    """Depois da decisão do gestor: aprovado cria os sensíveis nos mesmos sistemas; recusado não cria nada."""
+    if node_input.get("aprovado") is not True:  # só o True literal aprova
+        return []
+    return await github(ctx, ctx.state["sensiveis"]) + await nuvem(ctx, ctx.state["sensiveis"])
+
+
 async def concluir(ctx: Context, node_input: dict) -> dict:
     """Depois da junção (todos os ramos terminaram): fecha o pedido com o que foi criado."""
-    criados = [item for sistema in ("email", "github", "chat", "nuvem") for item in node_input[sistema]]
+    criados = [item for ramo in ("email", "github", "chat", "nuvem", "criar_sensiveis") for item in node_input[ramo]]
     return {
         "situacao": "concluido",
         "pedido": ctx.state["pedido"],

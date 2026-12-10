@@ -31,6 +31,15 @@ def _carregar(pedido_id: str) -> dict:
     return pedido
 
 
+def _criados(trilha: list[dict]) -> list[dict]:
+    """O que os sistemas já aceitaram, segundo a trilha (os nós registram cada chamada na hora)."""
+    return [
+        {"sistema": p["detalhe"]["sistema"], "recurso": p["detalhe"]["recurso"]}
+        for p in trilha
+        if p["etapa"] == "chamada_sistema" and p["detalhe"]["resultado"] != "erro"
+    ]
+
+
 def _falhar(pedido: dict, erro: Exception) -> None:
     pedido.update(situacao="falhou", pendencia=None)
     # O fluxo parou no meio: o que já aconteceu está na trilha, gravado pelos próprios nós.
@@ -38,11 +47,7 @@ def _falhar(pedido: dict, erro: Exception) -> None:
     for passo in trilha:
         if passo["etapa"] == "pedido_interpretado":
             pedido["pedido"] = passo["detalhe"]
-    pedido["acessos"]["criados"] = [
-        {"sistema": p["detalhe"]["sistema"], "recurso": p["detalhe"]["recurso"]}
-        for p in trilha
-        if p["etapa"] == "chamada_sistema" and p["detalhe"]["resultado"] != "erro"
-    ]
+    pedido["acessos"]["criados"] = _criados(trilha)
     repositorio.registrar(pedido["pedido_id"], "falhou", {"erro": repr(erro)})
 
 
@@ -61,6 +66,8 @@ async def abrir(corpo: NovoPedido) -> dict:
         pedido.update(await fluxo.iniciar(pedido["pedido_id"], corpo.texto))
     except Exception as erro:
         _falhar(pedido, erro)
+    if pedido["situacao"] == "aguardando_resposta":  # pausado no meio: mostra o que já foi criado
+        pedido["acessos"]["criados"] = _criados(repositorio.trilha(pedido["pedido_id"]))
     repositorio.salvar(pedido)
     if pedido["pendencia"]:
         repositorio.registrar(pedido["pedido_id"], "pendencia_aberta", pedido["pendencia"])
@@ -74,11 +81,15 @@ async def responder(pedido_id: str, corpo: Resposta) -> dict:
         pendencia = pedido["pendencia"]
         if not pendencia or pendencia["id"] != corpo.pendencia_id:
             raise HTTPException(409, "não existe pendência com esse id nesse pedido")
+        if pendencia["tipo"] == "aprovacao" and not isinstance(corpo.resposta.get("aprovado"), bool):
+            raise HTTPException(422, 'a resposta da aprovação é {"aprovado": true} ou {"aprovado": false}')
         repositorio.registrar(pedido_id, "resposta_recebida", corpo.model_dump())
         try:
             pedido.update(await fluxo.responder(pedido_id, pendencia, corpo.resposta))
         except Exception as erro:
             _falhar(pedido, erro)
+        if pedido["situacao"] == "aguardando_resposta":
+            pedido["acessos"]["criados"] = _criados(repositorio.trilha(pedido_id))
         repositorio.salvar(pedido)
         if pedido["pendencia"]:
             repositorio.registrar(pedido_id, "pendencia_aberta", pedido["pendencia"])

@@ -131,6 +131,7 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
             time = await consultar_diretorio("consultar_time", nome_ou_id=extraido.time)
             if time["encontrado"]:
                 pedido["time"] = time["id"]
+                ctx.state["gestor"] = {"nome": time["gestor"]["nome"], "email": time["gestor"]["email"]}  # quem aprova os sensíveis
             else:
                 pedido["time"] = None
                 problemas.append(f"o time '{extraido.time}' não existe no diretório; qual é o time?")
