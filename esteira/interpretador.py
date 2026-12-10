@@ -8,11 +8,11 @@ import json
 import os
 import re
 import unicodedata
-import uuid
 from typing import Literal
 
 from dotenv import load_dotenv
 from google.adk import Agent, Context
+from google.adk.events import RequestInput
 from google.genai import types
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -77,13 +77,27 @@ interpretador = Agent(
         "(ex.: 'engenheira de software' vira 'engenheiro-de-software', 'plena' vira 'pleno', 'sênior' vira 'senior').\n"
         "- Não confunda cargo com nível.\n"
         "- Se o texto cita um time, cargo ou nível que não está nas listas, devolva o valor como escrito, sem trocar por outro.\n"
-        "- Se o texto não traz um campo, devolva null. Nunca invente valor."
+        "- Se o texto não traz um campo, devolva null. Nunca invente valor.\n"
+        "- Respostas do RH depois do pedido completam o campo perguntado pela esteira."
     ),
 )
 
 
-async def preparar(ctx: Context, node_input: str) -> str:
+async def preparar(ctx: Context, node_input: str | dict) -> str:
     """Busca no diretório as opções válidas e monta a mensagem que o agente recebe."""
+    if isinstance(node_input, dict):
+        # Volta de `perguntar`: só pedido original + campos confirmados + última pergunta e resposta.
+        # Sem o fio acumulado, uma resposta antiga (ex.: "é o desligamento de outra pessoa") não contamina a leitura.
+        resposta = node_input.get("texto") or json.dumps(node_input, ensure_ascii=False)
+        confirmados = ", ".join(f"{k}={v}" for k, v in ctx.state.get("conferido", {}).items())
+        node_input = (
+            f"{ctx.state['texto']}\n\n"
+            + (f"Campos já confirmados (repita-os sem mudar): {confirmados}.\n" if confirmados else "")
+            + f"Pergunta da esteira: {ctx.state['pergunta']}\nResposta do RH: {resposta}\n"
+            "Da resposta do RH, preencha só o(s) campo(s) que a esteira perguntou."
+        )
+    else:
+        ctx.state["texto"] = node_input  # o pedido original; as rodadas de resposta não o alteram
     times = (await consultar_diretorio("listar_times"))["times"]
     cargos = await consultar_diretorio("listar_cargos")
     ctx.state["cargos_diretorio"] = cargos  # conferir reusa, sem nova chamada ao MCP
@@ -97,7 +111,9 @@ async def preparar(ctx: Context, node_input: str) -> str:
 
 async def conferir(ctx: Context, node_input: dict | None) -> dict:
     """Confere o pedido extraído no diretório e devolve o pedido ou uma pendência dado_faltante."""
-    extraido = PedidoExtraido.model_validate(node_input or {})
+    # Campos já conferidos em rodadas anteriores valem sobre a nova extração: a resposta do RH
+    # só completa o que faltava, nunca troca tipo nem pessoa de um pedido já conferido.
+    extraido = PedidoExtraido.model_validate({**(node_input or {}), **ctx.state.get("conferido", {})})
     problemas = []
     if not extraido.tipo:
         problemas.append("o pedido é de admissão ou de desligamento?")
@@ -106,13 +122,17 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
     elif extraido.tipo == "admissao" and len(_partes_nome(extraido.pessoa)) < 2:
         problemas.append("qual é o nome completo (nome e sobrenome)?")
 
+    # Campo inválido sai do pedido como None; o valor cru só aparece na pergunta.
     if extraido.tipo == "admissao":
         pedido = extraido.model_dump()
+        if extraido.pessoa and len(_partes_nome(extraido.pessoa)) < 2:
+            pedido["pessoa"] = None
         if extraido.time:
             time = await consultar_diretorio("consultar_time", nome_ou_id=extraido.time)
             if time["encontrado"]:
                 pedido["time"] = time["id"]
             else:
+                pedido["time"] = None
                 problemas.append(f"o time '{extraido.time}' não existe no diretório; qual é o time?")
         else:
             problemas.append("qual é o time?")
@@ -123,6 +143,7 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
         if cargo:
             pedido["cargo"] = cargo
         else:
+            pedido["cargo"] = None
             problemas.append(f"o cargo '{extraido.cargo}' não existe no diretório; qual é o cargo?" if extraido.cargo else "qual é o cargo?")
         nivel_por_texto = {_normalizar(n): n for n in cargos["niveis"]}
         nivel_texto = _normalizar(extraido.nivel or "")
@@ -131,6 +152,7 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
         if nivel:
             pedido["nivel"] = nivel
         else:
+            pedido["nivel"] = None
             problemas.append(f"o nível '{extraido.nivel}' não existe no diretório; qual é o nível?" if extraido.nivel else "qual é o nível?")
         if not problemas:
             ctx.state["email"] = gerar_email(extraido.pessoa)
@@ -142,19 +164,24 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
                 pedido["pessoa"] = colaborador["nome"]
                 ctx.state["email"] = colaborador["email"]
             else:
+                pedido["pessoa"] = None
                 problemas.append(f"'{extraido.pessoa}' não está no diretório; qual é o nome completo da pessoa?")
 
     if pedido.get("tipo"):
+        # Sem tipo nada foi conferido de fato (a pessoa só se confere conhecendo o tipo).
+        ctx.state["conferido"] = {k: v for k, v in pedido.items() if v is not None}
         repositorio.registrar(ctx.session.id, "pedido_interpretado", pedido)  # já, antes de qualquer ramo falhar
     if problemas:
-        # A pausa de verdade (RequestInput) e a retomada com a resposta do RH entram na issue #4.
-        return {
-            "situacao": "aguardando_resposta",
-            "pedido": pedido,
-            "pendencia": {"id": str(uuid.uuid4()), "tipo": "dado_faltante", "mensagem": "Falta um dado: " + " ".join(problemas)},
-        }
+        ctx.state["pergunta"] = "Falta um dado: " + " ".join(problemas)
+        ctx.route = "faltando"  # perguntar pausa o fluxo; nada é criado antes da resposta
+        return {"pedido": pedido, "pendencia": None}
     if extraido.tipo == "admissao":
         ctx.route = "admissao"  # segue para a política e o provisionamento; quem conclui é o nó final
         return {"pedido": pedido, "pendencia": None}
     # Revogação do desligamento entra na issue #8; por ora o pedido conferido encerra o fluxo.
     return {"situacao": "concluido", "pedido": pedido, "pendencia": None}
+
+
+def perguntar(ctx: Context) -> RequestInput:
+    """Pausa o fluxo (RequestInput) até o RH responder; a resposta vira a saída do nó e volta a `preparar`."""
+    return RequestInput(message=ctx.state["pergunta"], payload={"tipo": "dado_faltante"})

@@ -3,8 +3,10 @@
 Grafo atual: preparar (opções do diretório via MCP) -> interpretador (agente)
 -> conferir (código, via MCP). Admissão conferida segue para politica (código)
 -> 4 ramos paralelos (email, github, chat, nuvem) -> juntar (JoinNode, espera
-todos) -> concluir. Pendência e desligamento não seguem a rota "admissao" e
-terminam em conferir. Aprovação, retentativa e revogação entram nas issues #4 a #8.
+todos) -> concluir. Dado faltante segue a rota "faltando" para perguntar, que
+pausa o fluxo (RequestInput); a resposta do RH volta a preparar e o pedido é
+reinterpretado e conferido de novo. Desligamento conferido termina em conferir.
+Aprovação, retentativa e revogação entram nas issues #5 a #8.
 """
 
 from google.adk import Runner
@@ -13,7 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import START, JoinNode, Workflow
 from google.genai import types
 
-from esteira.interpretador import conferir, interpretador, preparar
+from esteira.interpretador import conferir, interpretador, perguntar, preparar
 from esteira.provisionamento import chat, concluir, email, github, nuvem, politica
 
 APP_NAME = "esteira"
@@ -21,7 +23,8 @@ APP_NAME = "esteira"
 NOS_FINAIS = ("conferir", "concluir")
 
 grafo = [
-    (START, preparar, interpretador, conferir, {"admissao": politica}),
+    (START, preparar, interpretador, conferir, {"admissao": politica, "faltando": perguntar}),
+    (perguntar, preparar),  # ciclo só pela rota "faltando": repete até os dados valerem
     # Tupla = fan-out: os 4 ramos rodam em paralelo; JoinNode só dispara quando todos terminam.
     (politica, (email, github, chat, nuvem), JoinNode(name="juntar"), concluir),
 ]
@@ -30,21 +33,28 @@ app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo))
 runner = Runner(app=app, session_service=InMemorySessionService())
 
 
-async def iniciar(pedido_id: str, texto: str) -> dict:
-    """Roda o workflow para um pedido novo e devolve {situacao, pendencia, ...}."""
-    await runner.session_service.create_session(app_name=APP_NAME, user_id="rh", session_id=pedido_id)
+async def _rodar(pedido_id: str, mensagem: types.Content) -> dict:
+    """Roda (ou retoma) o workflow e devolve {situacao, pedido, pendencia, acessos} do que saiu."""
     saida = {}
-    async for evento in runner.run_async(
-        user_id="rh",
-        session_id=pedido_id,
-        new_message=types.Content(role="user", parts=[types.Part(text=texto)]),
-    ):
+    async for evento in runner.run_async(user_id="rh", session_id=pedido_id, new_message=mensagem):
         if evento.node_name in NOS_FINAIS and isinstance(evento.output, dict):
-            saida = evento.output
+            saida.update(evento.output)
+        for chamada in evento.get_function_calls():
+            if chamada.id in (evento.long_running_tool_ids or ()) and chamada.name == "adk_request_input":
+                # O id da pendência é o interrupt_id do ADK: a resposta usa o mesmo id para retomar esta pausa.
+                saida["situacao"] = "aguardando_resposta"
+                # O payload (tipo e o que mais a pausa trouxer) vai inteiro para a pendência.
+                saida["pendencia"] = {"id": chamada.id, "mensagem": chamada.args["message"], **(chamada.args.get("payload") or {})}
     return saida
 
 
+async def iniciar(pedido_id: str, texto: str) -> dict:
+    """Roda o workflow para um pedido novo."""
+    await runner.session_service.create_session(app_name=APP_NAME, user_id="rh", session_id=pedido_id)
+    return await _rodar(pedido_id, types.Content(role="user", parts=[types.Part(text=texto)]))
+
+
 async def responder(pedido_id: str, pendencia: dict, resposta: dict) -> dict:
-    """Retoma o pedido com a resposta humana. Stub: conclui o pedido."""
-    # A retomada real do workflow pausado (RequestInput) entra nas issues #4/#5/#6.
-    return {"situacao": "concluido", "pendencia": None}
+    """Retoma a pausa da pendência: uma FunctionResponse com o mesmo id do RequestInput."""
+    retomada = types.FunctionResponse(id=pendencia["id"], name="adk_request_input", response=resposta)
+    return await _rodar(pedido_id, types.Content(role="user", parts=[types.Part(function_response=retomada)]))

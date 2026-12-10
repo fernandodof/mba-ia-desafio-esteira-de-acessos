@@ -1,5 +1,6 @@
 """API da esteira de acessos (contrato do enunciado.md). Sobe com `uv run esteira-api`."""
 
+import asyncio
 import uuid
 
 import uvicorn
@@ -10,6 +11,8 @@ from pydantic import BaseModel
 from esteira import fluxo, repositorio
 
 api = FastAPI(title="Esteira de acessos da Nimbus")
+# Uma trava por pedido: duas respostas à mesma pendência não podem retomar o fluxo duas vezes.
+_travas: dict[str, asyncio.Lock] = {}
 
 
 class NovoPedido(BaseModel):
@@ -66,17 +69,20 @@ async def abrir(corpo: NovoPedido) -> dict:
 
 @api.post("/pedidos/{pedido_id}/respostas")
 async def responder(pedido_id: str, corpo: Resposta) -> dict:
-    pedido = _carregar(pedido_id)
-    pendencia = pedido["pendencia"]
-    if not pendencia or pendencia["id"] != corpo.pendencia_id:
-        raise HTTPException(409, "não existe pendência com esse id nesse pedido")
-    repositorio.registrar(pedido_id, "resposta_recebida", corpo.model_dump())
-    try:
-        pedido.update(await fluxo.responder(pedido_id, pendencia, corpo.resposta))
-    except Exception as erro:
-        _falhar(pedido, erro)
-    repositorio.salvar(pedido)
-    return pedido
+    async with _travas.setdefault(pedido_id, asyncio.Lock()):
+        pedido = _carregar(pedido_id)
+        pendencia = pedido["pendencia"]
+        if not pendencia or pendencia["id"] != corpo.pendencia_id:
+            raise HTTPException(409, "não existe pendência com esse id nesse pedido")
+        repositorio.registrar(pedido_id, "resposta_recebida", corpo.model_dump())
+        try:
+            pedido.update(await fluxo.responder(pedido_id, pendencia, corpo.resposta))
+        except Exception as erro:
+            _falhar(pedido, erro)
+        repositorio.salvar(pedido)
+        if pedido["pendencia"]:
+            repositorio.registrar(pedido_id, "pendencia_aberta", pedido["pendencia"])
+        return pedido
 
 
 @api.get("/pedidos/{pedido_id}")
