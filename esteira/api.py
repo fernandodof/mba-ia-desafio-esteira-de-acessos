@@ -30,6 +30,16 @@ def _carregar(pedido_id: str) -> dict:
 
 def _falhar(pedido: dict, erro: Exception) -> None:
     pedido.update(situacao="falhou", pendencia=None)
+    # O fluxo parou no meio: o que já aconteceu está na trilha, gravado pelos próprios nós.
+    trilha = repositorio.trilha(pedido["pedido_id"])
+    for passo in trilha:
+        if passo["etapa"] == "pedido_interpretado":
+            pedido["pedido"] = passo["detalhe"]
+    pedido["acessos"]["criados"] = [
+        {"sistema": p["detalhe"]["sistema"], "recurso": p["detalhe"]["recurso"]}
+        for p in trilha
+        if p["etapa"] == "chamada_sistema" and p["detalhe"]["resultado"] != "erro"
+    ]
     repositorio.registrar(pedido["pedido_id"], "falhou", {"erro": repr(erro)})
 
 
@@ -49,8 +59,6 @@ async def abrir(corpo: NovoPedido) -> dict:
     except Exception as erro:
         _falhar(pedido, erro)
     repositorio.salvar(pedido)
-    if (pedido["pedido"] or {}).get("tipo"):
-        repositorio.registrar(pedido["pedido_id"], "pedido_interpretado", pedido["pedido"])
     if pedido["pendencia"]:
         repositorio.registrar(pedido["pedido_id"], "pendencia_aberta", pedido["pendencia"])
     return pedido

@@ -18,6 +18,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel
 
+from esteira import repositorio
+
 load_dotenv()  # o modelo do agente vem do .env, lido na importação
 
 URL_DIRETORIO = "http://localhost:8765/mcp"
@@ -142,6 +144,8 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
             else:
                 problemas.append(f"'{extraido.pessoa}' não está no diretório; qual é o nome completo da pessoa?")
 
+    if pedido.get("tipo"):
+        repositorio.registrar(ctx.session.id, "pedido_interpretado", pedido)  # já, antes de qualquer ramo falhar
     if problemas:
         # A pausa de verdade (RequestInput) e a retomada com a resposta do RH entram na issue #4.
         return {
@@ -149,5 +153,8 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
             "pedido": pedido,
             "pendencia": {"id": str(uuid.uuid4()), "tipo": "dado_faltante", "mensagem": "Falta um dado: " + " ".join(problemas)},
         }
-    # Provisionamento entra na issue #3; por ora o pedido conferido encerra o fluxo.
+    if extraido.tipo == "admissao":
+        ctx.route = "admissao"  # segue para a política e o provisionamento; quem conclui é o nó final
+        return {"pedido": pedido, "pendencia": None}
+    # Revogação do desligamento entra na issue #8; por ora o pedido conferido encerra o fluxo.
     return {"situacao": "concluido", "pedido": pedido, "pendencia": None}
