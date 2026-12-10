@@ -3,10 +3,12 @@
 Grafo atual: preparar (opções do diretório via MCP) -> interpretador (agente)
 -> conferir (código, via MCP). Admissão conferida segue para politica (código)
 -> 4 ramos paralelos (email, github, chat, nuvem) -> juntar (JoinNode, espera
-todos) -> concluir. Dado faltante segue a rota "faltando" para perguntar, que
-pausa o fluxo (RequestInput); a resposta do RH volta a preparar e o pedido é
-reinterpretado e conferido de novo. Desligamento conferido termina em conferir.
-Aprovação, retentativa e revogação entram nas issues #5 a #8.
+todos) -> concluir, mais o ramo aprovacao (RequestInput ao gestor do time
+quando há sensíveis) -> decidir (registra a decisão) -> criar_sensiveis, que também alimenta juntar. Dado
+faltante segue a rota "faltando" para perguntar, que pausa o fluxo
+(RequestInput); a resposta do RH volta a preparar e o pedido é reinterpretado
+e conferido de novo. Desligamento conferido termina em conferir.
+Retentativa e revogação entram nas issues #7 e #8.
 """
 
 from google.adk import Runner
@@ -16,17 +18,21 @@ from google.adk.workflow import START, JoinNode, Workflow
 from google.genai import types
 
 from esteira.interpretador import conferir, interpretador, perguntar, preparar
-from esteira.provisionamento import chat, concluir, email, github, nuvem, politica
+from esteira.provisionamento import aprovacao, chat, concluir, criar_sensiveis, decidir, email, github, nuvem, politica
 
 APP_NAME = "esteira"
 # Só os nós que encerram o fluxo produzem o resultado da API; politica/juntar também emitem dicts.
 NOS_FINAIS = ("conferir", "concluir")
 
+juntar = JoinNode(name="juntar")
 grafo = [
     (START, preparar, interpretador, conferir, {"admissao": politica, "faltando": perguntar}),
     (perguntar, preparar),  # ciclo só pela rota "faltando": repete até os dados valerem
-    # Tupla = fan-out: os 4 ramos rodam em paralelo; JoinNode só dispara quando todos terminam.
-    (politica, (email, github, chat, nuvem), JoinNode(name="juntar"), concluir),
+    # Tupla = fan-out: os ramos rodam em paralelo; JoinNode só dispara quando todos terminam.
+    # Os sensíveis têm ramo próprio: a pausa da aprovação segura só ele, e retomá-lo não reexecuta github/nuvem.
+    (politica, (email, github, chat, nuvem, aprovacao)),
+    (aprovacao, decidir, criar_sensiveis),
+    ((email, github, chat, nuvem, criar_sensiveis), juntar, concluir),
 ]
 app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo))
 # shortcut: sessões em memória não sobrevivem a reinício; trocar por DatabaseSessionService na issue #6.
