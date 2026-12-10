@@ -1,0 +1,85 @@
+"""API da esteira de acessos (contrato do enunciado.md). Sobe com `uv run esteira-api`."""
+
+import uuid
+
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+from esteira import fluxo, repositorio
+
+api = FastAPI(title="Esteira de acessos da Nimbus")
+
+
+class NovoPedido(BaseModel):
+    texto: str
+
+
+class Resposta(BaseModel):
+    pendencia_id: str
+    resposta: dict
+
+
+def _carregar(pedido_id: str) -> dict:
+    pedido = repositorio.obter(pedido_id)
+    if pedido is None:
+        raise HTTPException(404, "pedido não encontrado")
+    return pedido
+
+
+def _falhar(pedido: dict, erro: Exception) -> None:
+    pedido.update(situacao="falhou", pendencia=None)
+    repositorio.registrar(pedido["pedido_id"], "falhou", {"erro": repr(erro)})
+
+
+@api.post("/pedidos", status_code=201)
+async def abrir(corpo: NovoPedido) -> dict:
+    pedido = {
+        "pedido_id": str(uuid.uuid4()),
+        "situacao": "aguardando_resposta",
+        "pendencia": None,
+        "pedido": None,
+        "acessos": {"criados": [], "revogados": []},
+    }
+    repositorio.salvar(pedido)
+    repositorio.registrar(pedido["pedido_id"], "pedido_recebido", {"texto": corpo.texto})
+    try:
+        pedido.update(await fluxo.iniciar(pedido["pedido_id"], corpo.texto))
+    except Exception as erro:
+        _falhar(pedido, erro)
+    repositorio.salvar(pedido)
+    if pedido["pendencia"]:
+        repositorio.registrar(pedido["pedido_id"], "pendencia_aberta", pedido["pendencia"])
+    return pedido
+
+
+@api.post("/pedidos/{pedido_id}/respostas")
+async def responder(pedido_id: str, corpo: Resposta) -> dict:
+    pedido = _carregar(pedido_id)
+    pendencia = pedido["pendencia"]
+    if not pendencia or pendencia["id"] != corpo.pendencia_id:
+        raise HTTPException(409, "não existe pendência com esse id nesse pedido")
+    repositorio.registrar(pedido_id, "resposta_recebida", corpo.model_dump())
+    try:
+        pedido.update(await fluxo.responder(pedido_id, pendencia, corpo.resposta))
+    except Exception as erro:
+        _falhar(pedido, erro)
+    repositorio.salvar(pedido)
+    return pedido
+
+
+@api.get("/pedidos/{pedido_id}")
+def consultar(pedido_id: str) -> dict:
+    return _carregar(pedido_id)
+
+
+@api.get("/pedidos/{pedido_id}/trilha")
+def consultar_trilha(pedido_id: str) -> list[dict]:
+    _carregar(pedido_id)
+    return repositorio.trilha(pedido_id)
+
+
+def main() -> None:
+    load_dotenv()
+    uvicorn.run(api, host="127.0.0.1", port=8000)
