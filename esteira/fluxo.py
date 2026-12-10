@@ -1,10 +1,9 @@
 """Ponto onde a API aciona o ADK: App + Runner do workflow da esteira.
 
-Por enquanto o workflow é um stub de um nó só; agente, política, aprovação e
-provisionamento entram nas próximas issues (#2 a #8).
+Grafo atual: preparar (opções do diretório via MCP) -> interpretador (agente)
+-> conferir (código, via MCP). Política, aprovação e provisionamento entram
+nas próximas issues (#3 a #8).
 """
-
-import uuid
 
 from google.adk import Runner
 from google.adk.apps import App
@@ -12,22 +11,11 @@ from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import START, Workflow
 from google.genai import types
 
+from esteira.interpretador import conferir, interpretador, preparar
+
 APP_NAME = "esteira"
 
-
-def interpretar(node_input: str) -> dict:
-    # stub: devolve uma pendência ao RH até o agente da issue #2 existir.
-    return {
-        "situacao": "aguardando_resposta",
-        "pendencia": {
-            "id": str(uuid.uuid4()),
-            "tipo": "dado_faltante",
-            "mensagem": "Fluxo ainda não implementado: responda qualquer texto para concluir.",
-        },
-    }
-
-
-app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=[(START, interpretar)]))
+app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=[(START, preparar, interpretador, conferir)]))
 # shortcut: sessões em memória não sobrevivem a reinício; trocar por DatabaseSessionService na issue #6.
 runner = Runner(app=app, session_service=InMemorySessionService())
 
