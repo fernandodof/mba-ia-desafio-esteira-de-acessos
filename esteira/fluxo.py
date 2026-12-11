@@ -8,7 +8,7 @@ quando há sensíveis) -> decidir (registra a decisão) -> criar_sensiveis, que 
 faltante segue a rota "faltando" para perguntar, que pausa o fluxo
 (RequestInput); a resposta do RH volta a preparar e o pedido é reinterpretado
 e conferido de novo. Desligamento conferido termina em conferir.
-Retentativa e revogação entram nas issues #7 e #8.
+A retentativa fica dentro de cada chamada (provisionamento._chamar), nunca no nó; revogação entra na #8.
 """
 
 from google.adk import Runner

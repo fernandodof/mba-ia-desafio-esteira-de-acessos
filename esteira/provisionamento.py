@@ -4,10 +4,15 @@
 um nó por sistema cria os acessos, em ramos paralelos, e `concluir` roda depois da junção.
 """
 
+import asyncio
 import json
+import logging
+import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
+from dotenv import load_dotenv
 from google.adk import Context
 from google.adk.events import RequestInput
 
@@ -42,21 +47,69 @@ async def politica(ctx: Context, node_input: dict) -> dict:
     return acessos
 
 
-async def _chamar(ctx: Context, sistema: str, recurso: str, metodo: str, url: str, ja_existe: int | None = None, **kw) -> None:
-    """Uma chamada a um sistema, registrada na trilha na hora (sobrevive a falha de outro ramo)."""
-    async with httpx.AsyncClient(base_url=URL_SISTEMAS, timeout=30) as cliente:
-        resposta = await cliente.request(metodo, url, **kw)
-    resultado = "ja_existia" if resposta.status_code == ja_existe else "criado" if resposta.is_success else "erro"
-    repositorio.registrar(
-        ctx.session.id,  # a sessão do ADK é aberta com o pedido_id
-        "chamada_sistema",
-        {"sistema": sistema, "recurso": recurso, "status": resposta.status_code, "resultado": resultado},
-    )
-    if resultado == "erro":
-        resposta.raise_for_status()
+load_dotenv()  # ESTEIRA_* podem vir do .env, sem depender de quem importou antes
+# Esgotar encerra o pedido como `falhou` (e descarta uma aprovação já dada): 8 tentativas ~ 20 s de pane absorvidos.
+TENTATIVAS = max(1, int(os.environ.get("ESTEIRA_TENTATIVAS", "8")))
+ESPERA_BASE_S, ESPERA_MAX_S = 0.5, 4  # backoff: 0.5, 1, 2, 4, 4, ... s entre tentativas
+# Uma escrita leva ~800 ms; acima disso é "lento". Timeout conta como falha que pode ter gravado (igual ao 504).
+TIMEOUT_S = float(os.environ.get("ESTEIRA_TIMEOUT_S", "10"))
+log = logging.getLogger(__name__)
 
 
-# Um nó por sistema. "Já existe" conta como sucesso; retentativa e idempotência entram na issue #7.
+async def _chamar(
+    ctx: Context,
+    sistema: str,
+    recurso: str,
+    metodo: str,
+    url: str,
+    ja_existe: int | None = None,
+    ja_feito: Callable[[httpx.AsyncClient], Awaitable[bool]] | None = None,
+    ja_na_resposta: Callable[[httpx.Response], bool] | None = None,
+    ok: str = "criado",
+    ja: str = "ja_existia",
+    tentativas: int = TENTATIVAS,
+    **kw,
+) -> None:
+    """Uma escrita num sistema com retentativa: 5xx/timeout repetem com backoff, o nó só falha ao esgotar.
+
+    Repetir só é seguro porque cada chamada é idempotente (409 no e-mail, PUT no GitHub,
+    Idempotency-Key no chat) ou, sem idempotência (nuvem), `ja_feito` confere o estado antes de cada tentativa.
+    Cada tentativa vai para a trilha na hora (sobrevive a falha de outro ramo).
+    `ok`/`ja` nomeiam o resultado na trilha (a revogação passa "removido"/"nao_encontrado").
+    """
+    tentativas = max(1, tentativas)
+    pode_ter_gravado = False  # uma escrita anterior desta chamada falhou sem saber se gravou (5xx ou timeout)
+    async with httpx.AsyncClient(base_url=URL_SISTEMAS, timeout=TIMEOUT_S) as cliente:
+        for tentativa in range(1, tentativas + 1):
+            escreveu = False
+            # "Já estava lá" depois de uma falha incerta foi gravado por nós: conta como `ok`, não `ja`.
+            ja_ou_ok = ok if pode_ter_gravado else ja
+            try:
+                if ja_feito and await ja_feito(cliente):
+                    resposta, status, resultado = None, None, ja_ou_ok  # conferido por GET: não escreve de novo
+                else:
+                    escreveu = True
+                    resposta = await cliente.request(metodo, url, **kw)
+                    status = resposta.status_code
+                    ja_estava = status == ja_existe or (resposta.is_success and ja_na_resposta and ja_na_resposta(resposta))
+                    resultado = ja_ou_ok if ja_estava else ok if resposta.is_success else "erro"
+            except httpx.TransportError as erro:  # timeout ou conexão: o efeito pode ter sido aplicado
+                resposta, status, resultado = None, repr(erro), "erro"
+            except httpx.HTTPStatusError as erro:  # o GET de `ja_feito` falhou: nada escrito, repete como a escrita
+                resposta, status, resultado = erro.response, erro.response.status_code, "erro"
+            detalhe = {"sistema": sistema, "recurso": recurso, "tentativa": tentativa, "status": status, "resultado": resultado}
+            repositorio.registrar(ctx.session.id, "chamada_sistema", detalhe)  # a sessão do ADK é aberta com o pedido_id
+            log.info("%s %s %s: tentativa %d -> %s (%s)", metodo, sistema, recurso, tentativa, status, resultado)
+            if resultado != "erro":
+                return
+            transitorio = resposta is None or resposta.status_code >= 500
+            pode_ter_gravado |= escreveu and transitorio
+            if not transitorio or tentativa == tentativas:
+                log.error("%s %s %s: desistindo após %d tentativa(s)", metodo, sistema, recurso, tentativa)
+                if resposta is None:
+                    raise RuntimeError(f"{sistema} {recurso}: {status}")
+                resposta.raise_for_status()
+            await asyncio.sleep(min(ESPERA_MAX_S, ESPERA_BASE_S * 2 ** (tentativa - 1)))
 
 
 async def email(ctx: Context, node_input: dict) -> list[dict]:
@@ -69,7 +122,10 @@ async def email(ctx: Context, node_input: dict) -> list[dict]:
 async def github(ctx: Context, node_input: dict) -> list[dict]:
     criados = []
     for time in node_input["times_github"]:
-        await _chamar(ctx, "github", time, "PUT", f"/github/times/{time}/membros/{ctx.state['email']}")  # PUT já é idempotente
+        await _chamar(  # PUT já é idempotente; a resposta diz se a pessoa já era membro
+            ctx, "github", time, "PUT", f"/github/times/{time}/membros/{ctx.state['email']}",
+            ja_na_resposta=lambda r: r.json().get("ja_era_membro") is True,
+        )
         criados.append({"sistema": "github", "recurso": time})
     return criados
 
@@ -77,15 +133,28 @@ async def github(ctx: Context, node_input: dict) -> list[dict]:
 async def chat(ctx: Context, node_input: dict) -> list[dict]:
     criados = []
     for canal in node_input["canais"]:
-        await _chamar(ctx, "chat", canal, "POST", f"/chat/canais/{canal}/membros", json={"email": ctx.state["email"]})
+        # Chave estável por pedido + canal + e-mail: a repetição (retentativa ou retomada) devolve 200 com o registro anterior.
+        chave = f"{ctx.session.id}:{canal}:{ctx.state['email']}"
+        await _chamar(
+            ctx, "chat", canal, "POST", f"/chat/canais/{canal}/membros",
+            ja_existe=200, json={"email": ctx.state["email"]}, headers={"Idempotency-Key": chave},
+        )
         criados.append({"sistema": "chat", "recurso": canal})
     return criados
 
 
 async def nuvem(ctx: Context, node_input: dict) -> list[dict]:
+    pessoa = ctx.state["email"]
     criados = []
     for papel in node_input["papeis_nuvem"]:
-        await _chamar(ctx, "nuvem", papel, "POST", "/nuvem/papeis", json={"email": ctx.state["email"], "papel": papel})
+
+        # Nuvem não tem idempotência: antes de cada POST (inclusive o primeiro, p/ retomadas) confere se já foi atribuído.
+        async def ja_atribuido(cliente: httpx.AsyncClient, papel=papel) -> bool:
+            resposta = await cliente.get("/nuvem/papeis", params={"email": pessoa})
+            resposta.raise_for_status()
+            return any(a["papel"] == papel for a in resposta.json()["atribuicoes"])
+
+        await _chamar(ctx, "nuvem", papel, "POST", "/nuvem/papeis", ja_feito=ja_atribuido, json={"email": pessoa, "papel": papel})
         criados.append({"sistema": "nuvem", "recurso": papel})
     return criados
 
@@ -104,7 +173,7 @@ def aprovacao(ctx: Context, node_input: dict) -> RequestInput | dict:
 
 
 def decidir(ctx: Context, node_input: dict) -> dict:
-    """Registra a decisão do gestor uma vez só, fora de criar_sensiveis (que pode ser retentado na #7)."""
+    """Registra a decisão do gestor uma vez só, fora de criar_sensiveis (que se repete por chamada, não por nó)."""
     if "aprovado" in node_input:  # perfil sem sensíveis: não houve pausa nem decisão
         repositorio.registrar(ctx.session.id, "decisao_gestor", {"gestor": ctx.state["gestor"], "aprovado": node_input["aprovado"]})
     return node_input
