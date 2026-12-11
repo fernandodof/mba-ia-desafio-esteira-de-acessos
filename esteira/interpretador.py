@@ -68,7 +68,11 @@ interpretador = Agent(
     model=os.getenv("MODELO_INTERPRETADOR") or "gemini-3.5-flash-lite",  # chave vazia no .env cai no padrão
     output_schema=PedidoExtraido,
     # Raciocínio mínimo: extração simples; com o padrão a latência ia a dezenas de segundos.
-    generate_content_config=types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_level="minimal")),
+    generate_content_config=types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level="minimal"),
+        # 503/429 do Gemini ("high demand") são passageiros; sem retentativa o pedido termina `falhou`.
+        http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=5)),
+    ),
     instruction=(
         "Você lê pedidos do RH da Nimbus escritos em português e extrai um pedido estruturado.\n"
         "- tipo: 'admissao' ou 'desligamento'.\n"
