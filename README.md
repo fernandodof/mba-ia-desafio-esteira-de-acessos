@@ -36,7 +36,7 @@ flowchart TD
 |---|---|---|
 | `preparar` | função | Busca no diretório (MCP) times, cargos e níveis e monta a mensagem do agente. Na volta de uma pergunta, envia só o pedido original + campos confirmados + última pergunta/resposta. |
 | `interpretador` | `LlmAgent` | Extrai `tipo`, `pessoa`, `time`, `cargo`, `nivel` com `output_schema=PedidoExtraido`. Não decide nada. |
-| `conferir` | função | Confere cada campo no diretório via MCP; o e-mail é gerado em código na admissão (`interpretador.py:159`) e vem do diretório no desligamento (`interpretador.py:166`). Roteia: `admissao`, `desligamento` ou `faltando`. Registra `pedido_interpretado` na trilha. |
+| `conferir` | função | Confere cada campo no diretório via MCP; o e-mail é gerado em código na admissão (`interpretador.py:163`) e vem do diretório no desligamento (`interpretador.py:170`). Roteia: `admissao`, `desligamento` ou `faltando`. Registra `pedido_interpretado` na trilha. |
 | `perguntar` | função → `RequestInput` | Pausa o fluxo com a pendência `dado_faltante`; a resposta volta para `preparar`. |
 | `politica` | função | Calcula os acessos a partir de `dados/politica.json` e separa os sensíveis. |
 | `email`, `github`, `chat`, `nuvem` | função | Um ramo por sistema, em paralelo, criando os acessos não sensíveis. |
@@ -65,13 +65,13 @@ flowchart TD
 
 - `esteira/provisionamento.py:26` `calcular_acessos`: soma `todos` + `por_time[time]` + `por_nivel[nivel]` lidos de `dados/politica.json` e marca os sensíveis.
 - `esteira/provisionamento.py:39` `politica`: chama `calcular_acessos` com o pedido já conferido e tira os sensíveis dos ramos comuns.
-- `esteira/interpretador.py:112` `conferir`: time, cargo e nível só passam se existem no diretório (MCP); e-mail sai de `gerar_email` (`interpretador.py:49`).
+- `esteira/interpretador.py:116` `conferir`: time, cargo e nível só passam se existem no diretório (MCP); e-mail sai de `gerar_email` (`interpretador.py:49`).
 
 **Por que não depende do modelo:** o modelo só devolve `PedidoExtraido` (tipo, pessoa, time, cargo, nível). Ele nunca vê nem devolve uma lista de acessos; a lista é calculada em código a partir dos ids conferidos.
 
 ### 2. Nada sensível sem o gestor
 
-- `esteira/provisionamento.py:165` `aprovacao`: devolve `RequestInput` com `tipo: "aprovacao"`, o gestor (vindo do diretório em `conferir`, `interpretador.py:134`) e os acessos sensíveis.
+- `esteira/provisionamento.py:165` `aprovacao`: devolve `RequestInput` com `tipo: "aprovacao"`, o gestor (vindo do diretório em `conferir`, `interpretador.py:138`) e os acessos sensíveis.
 - `aprovacao` é ramo irmão de `email`, `github`, `chat` e `nuvem` (`fluxo.py:41`): a pausa segura só ele, os acessos não sensíveis são criados enquanto o gestor não responde, e retomar a aprovação não reexecuta os outros ramos.
 - `esteira/provisionamento.py:178` `decidir`: grava `decisao_gestor` na trilha.
 - `esteira/provisionamento.py:185` `criar_sensiveis`: `if node_input.get("aprovado") is not True: return []` (linha 187).
@@ -107,7 +107,7 @@ flowchart TD
 - `provisionamento.py:223` `_revogar_membro` (GitHub e chat): `GET` da lista antes do `DELETE`, para saber se a pessoa ainda é membro.
 - `provisionamento.py:252` `revogar_nuvem`: lista as atribuições da pessoa e filtra pelo e-mail exato (`a["email"] == pessoa`, linha 268) antes de remover cada uma pelo id.
 - Insistência: `TENTATIVAS_REVOGACAO` = 60 (`provisionamento.py:54`), ~4 min de pane absorvidos.
-- A pessoa é conferida no diretório via MCP e o e-mail vem dele (`interpretador.py:163–166`); só esse e-mail entra em caminhos e filtros.
+- A pessoa é conferida no diretório via MCP e o e-mail vem dele (`interpretador.py:167–170`); só esse e-mail entra em caminhos e filtros.
 
 **Por que não depende do modelo:** o modelo extrai só o nome. O e-mail vem do diretório, os times e canais são os da política inteira e, na nuvem, saem todas as atribuições desse e-mail.
 
@@ -174,19 +174,30 @@ uv run nimbus-verificar --pessoa marcos.vieira@nimbus.dev --desligado
 uv run pytest   # testes dos sistemas simulados (testes/), não da esteira
 ```
 
+### Validação de ponta a ponta
+
+`scripts/fluxo_avaliador.py` reproduz os passos 1 a 11 do fluxo do avaliador com as frases do enunciado. Precisa de `nimbus-sistemas` e `nimbus-diretorio` no ar e de **nada** em `:8000`: o script sobe a própria API (`uv run esteira-api`, log em `var/fluxo-avaliador-api.log`) e a reinicia com SIGINT no passo 7.
+
+```
+uv run python scripts/fluxo_avaliador.py
+```
+
+Faz `POST /admin/reset`, abre os pedidos dos passos 2 a 10 em ordem, responde as pendências (time Jurídico, depois Dados; recusa da Beatriz; aprovação do Tiago depois do reinício), liga e desliga as falhas dos passos 8 e 10 e confere: `nimbus-verificar` com código 0 para cada pessoa, nada criado enquanto há `dado_faltante`, Sofia Arantes na pendência e sensíveis ausentes antes da decisão, pendência intacta depois do reinício, `409` sem mudança na resposta repetida, um registro por canal e papel da Renata, Priscila intacta após o desligamento do Marcos, escritas de sistemas diferentes sobrepostas no registro, nenhum efeito `duplicado`, trilha do Tiago com pedido, decisão e chamadas, e consultas novas em `var/diretorio-consultas.log`. Imprime uma linha `PASS`/`FAIL` por verificação e sai com `1` se alguma falhar. Leva cerca de 1 minuto e faz chamadas reais ao Gemini.
+
 ## Escolha do modelo
 
 - `gemini-2.5-flash` responde `404` para usuários novos do AI Studio.
-- Nos modelos 3.5, `thinking_budget=0` dá `400`; por isso `thinking_level="minimal"` (`interpretador.py:71`). A tarefa é extração simples e não precisa de raciocínio longo.
+- Nos modelos 3.5, `thinking_budget=0` dá `400`; por isso `thinking_level="minimal"` (`interpretador.py:72`). A tarefa é extração simples e não precisa de raciocínio longo.
 - Latência medida por chamada: `gemini-3.5-flash-lite` ~3–8 s; `gemini-3.5-flash` ~22 s. Ficou o lite como padrão (`interpretador.py:68`).
+- `503`/`429` ("high demand") do Gemini são passageiros: o agente refaz a chamada até 5 vezes com espera crescente (`HttpRetryOptions`, `interpretador.py:74`). Sem isso um pedido terminava `falhou` numa rodada real.
 
 ## Limitações do ADK e contornos
 
 - **Retomar uma pausa fora do `adk web`.** A API devolve uma `FunctionResponse` de nome `adk_request_input` com o mesmo id da chamada pausada (`fluxo.py:103–106`). Esse id é o `pendencia.id` do contrato (`fluxo.py:84–89`).
 - **Sem `ResumabilityConfig` de propósito** (`fluxo.py:69–71`). Com `is_resumable=True` o ADK reemite na retomada a saída de nós já concluídos, e o `TrilhaPlugin` duplicaria `politica_aplicada`/`concluido` na trilha. A retomada funciona pelos eventos da sessão em SQLite.
-- **O plugin não vê a saída do agente.** Por isso `conferir` registra `pedido_interpretado` (`interpretador.py:174`), `_chamar` registra cada `chamada_sistema` (`provisionamento.py:103`), `decidir` registra `decisao_gestor` (`provisionamento.py:181`) e a API registra `pedido_recebido`, `resposta_recebida` e `pendencia_aberta`.
+- **O plugin não vê a saída do agente.** Por isso `conferir` registra `pedido_interpretado` (`interpretador.py:178`), `_chamar` registra cada `chamada_sistema` (`provisionamento.py:103`), `decidir` registra `decisao_gestor` (`provisionamento.py:181`) e a API registra `pedido_recebido`, `resposta_recebida` e `pendencia_aberta`.
 - **Retentativa dentro da chamada, não no nó** (ver Garantia 3): reexecutar um nó repetiria POSTs já aceitos.
-- **Rodadas de resposta.** Acumular o histórico inteiro fazia o modelo derivar (uma resposta antiga contaminava a leitura). `preparar` envia só o pedido original, os campos confirmados e a última pergunta/resposta (`interpretador.py:88–98`), e `conferir` dá precedência aos campos já conferidos (`interpretador.py:116`).
+- **Rodadas de resposta.** Acumular o histórico inteiro fazia o modelo derivar (uma resposta antiga contaminava a leitura). `preparar` envia só o pedido original, os campos confirmados e a última pergunta/resposta (`interpretador.py:92–102`), e `conferir` dá precedência aos campos já conferidos (`interpretador.py:120`).
 
 ## Limites conhecidos
 
