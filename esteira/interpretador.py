@@ -176,11 +176,9 @@ async def conferir(ctx: Context, node_input: dict | None) -> dict:
         ctx.state["pergunta"] = "Falta um dado: " + " ".join(problemas)
         ctx.route = "faltando"  # perguntar pausa o fluxo; nada é criado antes da resposta
         return {"pedido": pedido, "pendencia": None}
-    if extraido.tipo == "admissao":
-        ctx.route = "admissao"  # segue para a política e o provisionamento; quem conclui é o nó final
-        return {"pedido": pedido, "pendencia": None}
-    # Revogação do desligamento entra na issue #8; por ora o pedido conferido encerra o fluxo.
-    return {"situacao": "concluido", "pedido": pedido, "pendencia": None}
+    # admissao segue para a política e o provisionamento; desligamento para a revogação. Quem conclui é o nó final.
+    ctx.route = extraido.tipo
+    return {"pedido": pedido, "pendencia": None}
 
 
 def perguntar(ctx: Context) -> RequestInput:

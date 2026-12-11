@@ -7,8 +7,9 @@ todos) -> concluir, mais o ramo aprovacao (RequestInput ao gestor do time
 quando há sensíveis) -> decidir (registra a decisão) -> criar_sensiveis, que também alimenta juntar. Dado
 faltante segue a rota "faltando" para perguntar, que pausa o fluxo
 (RequestInput); a resposta do RH volta a preparar e o pedido é reinterpretado
-e conferido de novo. Desligamento conferido termina em conferir.
-A retentativa fica dentro de cada chamada (provisionamento._chamar), nunca no nó; revogação entra na #8.
+e conferido de novo. Desligamento conferido segue a rota "desligamento" para revogacao (times e canais
+de toda a política) -> 4 ramos paralelos de revogação -> juntar_revogacao -> concluir_desligamento.
+A retentativa fica dentro de cada chamada (provisionamento._chamar), nunca no nó; a revogação insiste mais.
 """
 
 from google.adk import Runner
@@ -19,21 +20,28 @@ from google.genai import types
 
 from esteira import repositorio
 from esteira.interpretador import conferir, interpretador, perguntar, preparar
-from esteira.provisionamento import aprovacao, chat, concluir, criar_sensiveis, decidir, email, github, nuvem, politica
+from esteira.provisionamento import (
+    aprovacao, chat, concluir, concluir_desligamento, criar_sensiveis, decidir, email, github, nuvem, politica,
+    revogacao, revogar_chat, revogar_email, revogar_github, revogar_nuvem,
+)
 
 APP_NAME = "esteira"
 # Só os nós que encerram o fluxo produzem o resultado da API; politica/juntar também emitem dicts.
-NOS_FINAIS = ("conferir", "concluir")
+NOS_FINAIS = ("conferir", "concluir", "concluir_desligamento")
 
 juntar = JoinNode(name="juntar")
+juntar_revogacao = JoinNode(name="juntar_revogacao")
+revogar = (revogar_email, revogar_github, revogar_chat, revogar_nuvem)
 grafo = [
-    (START, preparar, interpretador, conferir, {"admissao": politica, "faltando": perguntar}),
+    (START, preparar, interpretador, conferir, {"admissao": politica, "desligamento": revogacao, "faltando": perguntar}),
     (perguntar, preparar),  # ciclo só pela rota "faltando": repete até os dados valerem
     # Tupla = fan-out: os ramos rodam em paralelo; JoinNode só dispara quando todos terminam.
     # Os sensíveis têm ramo próprio: a pausa da aprovação segura só ele, e retomá-lo não reexecuta github/nuvem.
     (politica, (email, github, chat, nuvem, aprovacao)),
     (aprovacao, decidir, criar_sensiveis),
     ((email, github, chat, nuvem, criar_sensiveis), juntar, concluir),
+    (revogacao, revogar),
+    (revogar, juntar_revogacao, concluir_desligamento),
 ]
 app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo))
 # Sessões (eventos do workflow) em SQLite ao lado dos pedidos: uma pausa sobrevive a reinício da API
@@ -54,7 +62,7 @@ async def _rodar(pedido_id: str, mensagem: types.Content) -> dict:
                 saida["situacao"] = "aguardando_resposta"
                 # O payload (tipo e o que mais a pausa trouxer) vai inteiro para a pendência.
                 saida["pendencia"] = {"id": chamada.id, "mensagem": chamada.args["message"], **(chamada.args.get("payload") or {})}
-    # Todo caminho normal termina com situacao (conferir/concluir ou uma pausa). Sem ela o ADK não fez nada,
+    # Todo caminho normal termina com situacao (um nó final ou uma pausa). Sem ela o ADK não fez nada,
     # p.ex. a pausa já fora respondida antes de um kill entre o evento do ADK e repositorio.salvar: vira falhou.
     if "situacao" not in saida:
         raise RuntimeError("retomada sem efeito")
