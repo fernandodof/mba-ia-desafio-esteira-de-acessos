@@ -14,6 +14,7 @@ A retentativa fica dentro de cada chamada (provisionamento._chamar), nunca no n�
 
 from google.adk import Runner
 from google.adk.apps import App
+from google.adk.plugins import BasePlugin
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.adk.workflow import START, JoinNode, Workflow
 from google.genai import types
@@ -43,7 +44,31 @@ grafo = [
     (revogacao, revogar),
     (revogar, juntar_revogacao, concluir_desligamento),
 ]
-app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo))
+
+
+class TrilhaPlugin(BasePlugin):
+    """Hook do ADK: grava na trilha o resultado das etapas do workflow que nenhum nó registra à mão.
+
+    O pedido extraído não chega aqui (a saída do agente não vira saída de nó): conferir o registra.
+    Chamadas aos sistemas (uma por tentativa) e a decisão do gestor também ficam nos nós, que as veem na hora.
+    """
+
+    ETAPAS = {"politica": "politica_aplicada", "revogacao": "revogacao_planejada",
+              "concluir": "concluido", "concluir_desligamento": "concluido"}
+
+    def __init__(self) -> None:
+        super().__init__(name="trilha")
+
+    async def on_event_callback(self, *, invocation_context, event):
+        etapa = self.ETAPAS.get(event.node_name)
+        if etapa and isinstance(event.output, dict):
+            # concluir repete o pedido (já na trilha): só os acessos.
+            repositorio.registrar(invocation_context.session.id, etapa, event.output.get("acessos", event.output))
+
+
+# Sem ResumabilityConfig(is_resumable=True) de propósito: resumível, o ADK reemite na retomada a saída de nós já
+# concluídos (_maybe_reemit_replayed_output) e o TrilhaPlugin duplicaria politica_aplicada/concluido na trilha.
+app = App(name=APP_NAME, root_agent=Workflow(name="esteira", edges=grafo), plugins=[TrilhaPlugin()])
 # Sessões (eventos do workflow) em SQLite ao lado dos pedidos: uma pausa sobrevive a reinício da API
 # e a retomada reconstrói o ponto de parada a partir desses eventos. O var/ já existe aqui: o repositorio
 # o cria ao salvar o pedido, antes da primeira conexão do ADK (é o que faz um clone limpo funcionar).
