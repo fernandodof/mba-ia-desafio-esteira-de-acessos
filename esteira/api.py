@@ -32,13 +32,17 @@ def _carregar(pedido_id: str) -> dict:
     return pedido
 
 
-def _criados(trilha: list[dict]) -> list[dict]:
+def _acessos(trilha: list[dict], resultados: tuple[str, ...]) -> list[dict]:
     """O que os sistemas já aceitaram, segundo a trilha (os nós registram cada chamada na hora)."""
     return [
         {"sistema": p["detalhe"]["sistema"], "recurso": p["detalhe"]["recurso"]}
         for p in trilha
-        if p["etapa"] == "chamada_sistema" and p["detalhe"]["resultado"] != "erro"
+        if p["etapa"] == "chamada_sistema" and p["detalhe"]["resultado"] in resultados
     ]
+
+
+def _criados(trilha: list[dict]) -> list[dict]:
+    return _acessos(trilha, ("criado", "ja_existia"))
 
 
 def _falhar(pedido: dict, erro: Exception) -> None:
@@ -49,6 +53,7 @@ def _falhar(pedido: dict, erro: Exception) -> None:
         if passo["etapa"] == "pedido_interpretado":
             pedido["pedido"] = passo["detalhe"]
     pedido["acessos"]["criados"] = _criados(trilha)
+    pedido["acessos"]["revogados"] = _acessos(trilha, ("removido",))
     repositorio.registrar(pedido["pedido_id"], "falhou", {"erro": repr(erro)})
 
 
