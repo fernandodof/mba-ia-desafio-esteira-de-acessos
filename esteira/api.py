@@ -1,6 +1,7 @@
 """API da esteira de acessos (contrato do enunciado.md). Sobe com `uv run esteira-api`."""
 
 import asyncio
+import logging
 import uuid
 
 import uvicorn
@@ -109,4 +110,6 @@ def consultar_trilha(pedido_id: str) -> list[dict]:
 
 def main() -> None:
     load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # uma linha por tentativa já vem de provisionamento
     uvicorn.run(api, host="127.0.0.1", port=8000)
